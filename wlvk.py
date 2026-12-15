@@ -102,19 +102,45 @@ def build_keymap(mappings):
     return "\n".join(lines) + "\n"
 
 
+_xkbcommon = None
+_xkbcommon_lock = threading.Lock()
+
+
+def _load_xkbcommon():
+    """Load libxkbcommon once and configure its function signatures."""
+    global _xkbcommon
+    if _xkbcommon is None:
+        with _xkbcommon_lock:
+            if _xkbcommon is None:
+                lib = ctypes.CDLL(XKBCOMMON_LIB)
+                lib.xkb_context_new.argtypes = [ctypes.c_int]
+                lib.xkb_context_new.restype = ctypes.c_void_p
+                lib.xkb_keymap_new_from_string.argtypes = [
+                    ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+                lib.xkb_keymap_new_from_string.restype = ctypes.c_void_p
+                lib.xkb_context_unref.argtypes = [ctypes.c_void_p]
+                lib.xkb_context_unref.restype = None
+                lib.xkb_keymap_unref.argtypes = [ctypes.c_void_p]
+                lib.xkb_keymap_unref.restype = None
+                _xkbcommon = lib
+    return _xkbcommon
+
+
 def validate_keymap(text):
     """Compile the keymap text with libxkbcommon; return (ok, message)."""
-    lib = ctypes.CDLL(XKBCOMMON_LIB)
-    lib.xkb_context_new.restype = ctypes.c_void_p
-    lib.xkb_keymap_new_from_string.restype = ctypes.c_void_p
-    lib.xkb_keymap_new_from_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
-                                               ctypes.c_int, ctypes.c_int]
+    lib = _load_xkbcommon()
     ctx = lib.xkb_context_new(0)
     if not ctx:
         return False, "xkb_context_new failed"
-    km = lib.xkb_keymap_new_from_string(ctx, text.encode(), 1, 0)  # TEXT_V1, NO_FLAGS
-    ok = bool(km)
-    return ok, "compiled" if ok else "xkb_keymap_new_from_string returned NULL"
+    km = None
+    try:
+        km = lib.xkb_keymap_new_from_string(ctx, text.encode(), 1, 0)  # TEXT_V1, NO_FLAGS
+        ok = bool(km)
+        return ok, "compiled" if ok else "xkb_keymap_new_from_string returned NULL"
+    finally:
+        if km:
+            lib.xkb_keymap_unref(km)
+        lib.xkb_context_unref(ctx)
 
 
 # ---------------------------------------------------------------------------
@@ -190,10 +216,13 @@ class VirtualKeyboardInjector:
         def on_remove(_data, _reg):
             pass
         self._keepalive += [on_global, on_remove]
-        lib.wl_proxy_add_listener(registry, ctypes.cast(
-            (ctypes.c_void_p * 2)(ctypes.cast(on_global, ctypes.c_void_p),
-                                  ctypes.cast(on_remove, ctypes.c_void_p)),
-            ctypes.c_void_p), None)
+        # libwayland stores the listener pointer without copying: keep the
+        # array alive on self for the lifetime of the registry proxy
+        self._registry_listener = (ctypes.c_void_p * 2)(
+            ctypes.cast(on_global, ctypes.c_void_p),
+            ctypes.cast(on_remove, ctypes.c_void_p))
+        lib.wl_proxy_add_listener(
+            registry, ctypes.cast(self._registry_listener, ctypes.c_void_p), None)
         lib.wl_display_roundtrip(self.display)
 
         seat_name = next((n for n, (i, _) in self.globals.items() if i == "wl_seat"), None)
@@ -238,9 +267,13 @@ class VirtualKeyboardInjector:
         return proxy
 
     def _mappings(self):
-        m = {kc: ks for name, (kc, ks) in FIXED_KEYS.items()}
+        # dynamic entries first, fixed entries last so fixed keycodes
+        # (return/space/etc.) can never be shadowed by a dynamic mapping
+        m = {}
         for keysym, kc in self._kcmap.items():
             m[kc] = keysym
+        for name, (kc, ks) in FIXED_KEYS.items():
+            m[kc] = ks
         return m
 
     def _send_keymap(self):
@@ -263,10 +296,17 @@ class VirtualKeyboardInjector:
     def _ensure_keysym(self, keysym):
         if keysym in self._kcmap:
             return
+        reserved = set(self._fixed.values())
+        # skip fixed keycodes (escape/backspace/tab/return/space) when allocating
+        while self._next_kc <= 255 and self._next_kc in reserved:
+            self._next_kc += 1
         if self._next_kc > 255:
-            # evict the least-recently-used char keycode and reuse it
-            old_ks, kc = next(iter(self._kcmap.items()))
-            self._kcmap.pop(old_ks)
+            # evict the least-recently-used non-reserved char keycode and reuse it
+            old_ks = next((ks for ks, old_kc in self._kcmap.items()
+                           if old_kc not in reserved), None)
+            if old_ks is None:
+                raise RuntimeError("no evictable non-reserved keycode available")
+            kc = self._kcmap.pop(old_ks)
         else:
             kc = self._next_kc
             self._next_kc += 1

@@ -17,65 +17,46 @@ Signals (like wvkbd/sysboard):
   SIGUSR1  hide       SIGUSR2  show       SIGRTMIN  toggle
 """
 
+import argparse
 import os
 import signal
 import subprocess
 import sys
+import threading
 
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
-from gi.repository import Gtk, Gdk, GLib, GtkLayerShell
+from gi.repository import Gtk, Gdk, GLib, GtkLayerShell, Pango
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from hangul import HangulComposer, SHIFT_CONS
+from config import load_config
+from hangul import HangulComposer
+from layout import (ACTION_LABELS, DUBEOLSIK, KO_ROWS, KO_BOTTOM,
+                    EN_ROWS, EN_BOTTOM, shifted_label)
+from physkeys import PhysicalKeyboardListener, labels_for_held
 from wlvk import VirtualKeyboardInjector
 
+_KO_LANGUAGE = Pango.Language.from_string("ko")
+
+
+def _style_label(widget):
+    """Force Korean language on the Pango layout so composed Hangul (한/영)
+    renders as syllable blocks even when the process locale is unset or C."""
+    attrs = Pango.AttrList()
+    attrs.insert(Pango.attr_language_new(_KO_LANGUAGE))
+    widget.set_attributes(attrs)
+
+# niri event-stream events that may change which output has the focused window
+_FOCUS_EVENTS = {"WindowFocusChanged", "WorkspaceActivated",
+                 "WorkspaceActiveWindowChanged", "WindowsChanged",
+                 "WorkspacesChanged"}
+
 # ---------------------------------------------------------------------------
-# layouts
+# layouts (see layout.py)
 # ---------------------------------------------------------------------------
 
-SHIFT_JUNG = {"ㅏ": "ㅐ", "ㅐ": "ㅒ", "ㅑ": "ㅒ", "ㅓ": "ㅔ", "ㅔ": "ㅖ",
-              "ㅕ": "ㅖ", "ㅗ": "ㅘ", "ㅜ": "ㅝ", "ㅡ": "ㅢ"}
-
-# 2-set (Dubeolsik) letter for each jamo: in IME mode the keyboard sends these
-# ASCII keys through fcitx5-hangul, identical to pressing them on a physical
-# keyboard.  Compound vowels map to their key sequence.
-DUBEOLSIK = {
-    "ㅂ": "q", "ㅈ": "w", "ㄷ": "e", "ㄱ": "r", "ㅅ": "t",
-    "ㅛ": "y", "ㅕ": "u", "ㅑ": "i", "ㅐ": "o", "ㅔ": "p",
-    "ㅁ": "a", "ㄴ": "s", "ㅇ": "d", "ㄹ": "f", "ㅎ": "g",
-    "ㅗ": "h", "ㅓ": "j", "ㅏ": "k", "ㅣ": "l",
-    "ㅋ": "z", "ㅌ": "x", "ㅊ": "c", "ㅍ": "v",
-    "ㅠ": "b", "ㅜ": "n", "ㅡ": "m",
-    "ㅃ": "Q", "ㅉ": "W", "ㄸ": "E", "ㄲ": "R", "ㅆ": "T",
-    "ㅒ": "O", "ㅖ": "P",
-    "ㅘ": "hk", "ㅙ": "ho", "ㅚ": "hl",
-    "ㅝ": "nj", "ㅞ": "np", "ㅟ": "nl", "ㅢ": "ml",
-}
-
-KO_ROWS = [
-    ["ㅂ", "ㅈ", "ㄷ", "ㄱ", "ㅅ", "ㅛ", "ㅕ", "ㅑ", "ㅐ", "ㅔ"],
-    ["ㅁ", "ㄴ", "ㅇ", "ㄹ", "ㅎ", "ㅗ", "ㅓ", "ㅏ", "ㅣ"],
-    ["Shift", "ㅋ", "ㅌ", "ㅊ", "ㅍ", "ㅠ", "ㅜ", "ㅡ", "Backspace"],
-]
-KO_BOTTOM = ["한/영", ",", "Space", ".", "Hide", "Enter"]
-
-EN_ROWS = [
-    ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
-    ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
-    ["Shift", "z", "x", "c", "v", "b", "n", "m", "Backspace"],
-]
-EN_BOTTOM = ["한/영", ",", "Space", ".", "Hide", "Enter"]
-
-SYM_ROWS = [
-    ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
-    ["@", "#", "$", "%", "&", "*", "(", ")", "'", '"'],
-    ["-/_", "+/=", ":/;", "!/?", "</>", "[/]", "]/}", "Backspace"],
-]
-SYM_BOTTOM = ["한/영", ",", "Space", ".", "Hide", "Enter"]
-
-CSS = b"""
+CSS_TEMPLATE = """
 window { background: rgba(30, 32, 38, 0.92); }
 #preview {
     color: #a6e3a1; font-size: 22px; font-weight: bold;
@@ -92,16 +73,17 @@ button:active { background: #585b70; }
 button.action { background: rgba(49, 53, 63, 0.95); color: #cdd6f4; font-size: 13px; }
 button.shift-on { background: #89b4fa; color: #1e1e26; }
 button.modetoggle { background: rgba(137, 180, 250, 0.25); }
+button.key-pressed { background: __HIGHLIGHT__; color: #1e1e26; }
 """
 
 
 class HangeulOSK:
 
-    def __init__(self):
+    def __init__(self, config_path=None, hidden=False):
+        self.cfg = load_config(config_path)
         self.injector = VirtualKeyboardInjector()
         self.composer = HangulComposer()
         self.mode = "ko"          # ko | en
-        self.symbols = False
         self.shift = False
         self._kbd_height = 236
         self._kbd_width = 800
@@ -111,11 +93,18 @@ class HangeulOSK:
         self.grid_box = None
         self._shift_buttons = []
         self._mode_buttons = []
+        self._buttons_by_label = {}
+        self._phys_held = set()
+        self._phys_listener = None
+        self._stop_event = threading.Event()
+        self._follow_check_src = None
+        self._preview_clear_src = None
         self._saved_im = None
         self.use_ime = self._detect_ime()
 
         css = Gtk.CssProvider()
-        css.load_from_data(CSS)
+        css.load_from_data(CSS_TEMPLATE.replace(
+            "__HIGHLIGHT__", self.cfg["highlight_color"]).encode())
         Gtk.StyleContext.add_provider_for_screen(
             Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
@@ -125,8 +114,13 @@ class HangeulOSK:
             signal.signal(sgn, fn)
 
         self._create_window()
-        self.win.show_all()
-        self._activate_ime()
+        if not hidden:
+            self.win.show_all()
+            self._activate_ime()
+        if self.cfg.get("follow_active_window", True):
+            self._start_focus_watcher()
+        if self.cfg.get("highlight_physical_keys", True):
+            self._start_phys_listener()
 
     # -- fcitx5 IME glue (overlay IME mode) --------------------------------------
 
@@ -146,14 +140,16 @@ class HangeulOSK:
         """True when fcitx5 knows the Hangul IM (fcitx5-hangul installed)."""
         return bool(self._fcitx("-m", "hangul"))
 
+    def _ime_target(self):
+        return "hangul" if self.mode == "ko" else "keyboard-us"
+
     def _activate_ime(self):
         """OSK shown: remember current IM, switch to hangul (ko) / us (en)."""
         if not self.use_ime:
             return
         if self._saved_im is None:
             self._saved_im = self._fcitx("-n") or None
-        target = "hangul" if (self.mode == "ko" and not self.symbols) else "keyboard-us"
-        self._fcitx("-s", target)
+        self._fcitx("-s", self._ime_target())
 
     def _deactivate_ime(self):
         """OSK hidden: restore whatever IM was active before."""
@@ -166,12 +162,11 @@ class HangeulOSK:
     def _sync_ime_mode(self):
         if not self.use_ime:
             return
-        target = "hangul" if (self.mode == "ko" and not self.symbols) else "keyboard-us"
-        self._fcitx("-s", target)
+        self._fcitx("-s", self._ime_target())
 
     # -- window management -------------------------------------------------------
 
-    def _focused_output_name(self):
+    def _focused_output_name(self, allow_pointer_fallback=True):
         """Output (connector) hosting the focused window; falls back to
         niri's focused-output (which follows the pointer) when no window."""
         import json as _json
@@ -187,6 +182,8 @@ class HangeulOSK:
                         return ws.get("output")
         except Exception:
             pass
+        if not allow_pointer_fallback:
+            return None
         try:
             out = subprocess.run(["niri", "msg", "-j", "focused-output"],
                                  capture_output=True, text=True, timeout=3)
@@ -221,7 +218,10 @@ class HangeulOSK:
                 return m
         return None
 
-    def _create_window(self):
+    def _create_window(self, name=None, mon=None):
+        if name is None:
+            name = self._focused_output_name()
+        self._cur_monitor_name = name
         self.win = Gtk.Window()
         GtkLayerShell.init_for_window(self.win)
         GtkLayerShell.set_layer(self.win, GtkLayerShell.Layer.OVERLAY)
@@ -231,11 +231,10 @@ class HangeulOSK:
             GtkLayerShell.set_anchor(self.win, edge, True)
         GtkLayerShell.set_exclusive_zone(self.win, self._kbd_height)
 
-        # place the keyboard on the currently focused output (niri follows the
-        # pointer for "focused output"); set_monitor must happen pre-realize
-        name = self._focused_output_name()
-        self._cur_monitor_name = name
-        mon = self._monitor_for_name(name)
+        # place the keyboard on the output hosting the focused window;
+        # set_monitor must happen before realize (so moving = new window)
+        if mon is None:
+            mon = self._monitor_for_name(name)
         if mon is not None:
             GtkLayerShell.set_monitor(self.win, mon)
             # stretch to the full monitor width deterministically
@@ -250,15 +249,105 @@ class HangeulOSK:
         self.preview.set_halign(Gtk.Align.START)
         self.preview.set_valign(Gtk.Align.CENTER)
         self.preview.set_text("")
+        _style_label(self.preview)
         self.grid_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self._shift_buttons = []
         self._mode_buttons = []
+        self._buttons_by_label = {}
         self._rebuild()
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         outer.pack_start(self.preview, False, False, 0)
         outer.pack_start(self.grid_box, True, True, 0)
         self.win.add(outer)
+
+    def _relocate(self, name, show=False):
+        """Recreate the layer-shell window on output `name`.
+
+        gtk-layer-shell requires set_monitor() before the surface is realized,
+        so a monitor change means building a fresh window.  The new one is
+        shown before the old one is destroyed so there is no gap."""
+        mon = self._monitor_for_name(name)
+        if mon is None:
+            print(f"[osk] follow: no monitor matched output {name!r}",
+                  file=sys.stderr, flush=True)
+            return False
+        old_win = self.win
+        was_visible = bool(old_win and old_win.get_visible())
+        self._create_window(name, mon=mon)
+        if show or was_visible:
+            self.win.show_all()
+        if old_win is not None:
+            old_win.destroy()
+        if was_visible:
+            print(f"[osk] followed focused window to output {name!r}",
+                  file=sys.stderr, flush=True)
+        return True
+
+    # -- follow focused window across outputs -----------------------------------
+
+    def _start_focus_watcher(self):
+        threading.Thread(target=self._focus_watcher_loop, name="niri-focus",
+                         daemon=True).start()
+
+    def _focus_watcher_loop(self):
+        """Subscribe to `niri msg -j event-stream` (JSON lines) and poke the
+        main loop whenever focus/workspace events could change our output."""
+        import json as _json
+        while not self._stop_event.is_set():
+            try:
+                proc = subprocess.Popen(
+                    ["niri", "msg", "-j", "event-stream"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, bufsize=1)
+            except Exception as exc:
+                print(f"[osk] focus watcher: cannot start niri event-stream: {exc}",
+                      file=sys.stderr, flush=True)
+                self._stop_event.wait(2.0)
+                continue
+            try:
+                for line in proc.stdout:
+                    if self._stop_event.is_set():
+                        break
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        data = _json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(data, dict) and any(k in _FOCUS_EVENTS for k in data):
+                        GLib.idle_add(self._schedule_follow_check)
+            except Exception as exc:
+                print(f"[osk] focus watcher read error: {exc}",
+                      file=sys.stderr, flush=True)
+            finally:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            if not self._stop_event.is_set():
+                self._stop_event.wait(1.0)
+
+    def _schedule_follow_check(self):
+        if self._follow_check_src is None:
+            self._follow_check_src = GLib.timeout_add(150, self._follow_check_now)
+        return False
+
+    def _follow_check_now(self):
+        self._follow_check_src = None
+        if not self.cfg.get("follow_active_window", True):
+            return False
+        if not self.win or not self.win.get_visible():
+            return False
+        name = self._focused_output_name(allow_pointer_fallback=False)
+        if name and name != self._cur_monitor_name:
+            self._relocate(name)
+        return False
 
     # -- window visibility -----------------------------------------------------
 
@@ -272,24 +361,70 @@ class HangeulOSK:
         GLib.idle_add(self._do_toggle)
 
     def _do_hide(self):
+        self._phys_held.clear()
         self._deactivate_ime()
         self.win.hide()
+        self._apply_highlights()
+        self._refresh_labels()
 
     def _do_show(self):
         name = self._focused_output_name()
-        if name != self._cur_monitor_name:
-            old = self.win
-            self.win = None
-            old.destroy()
-            self._create_window()
+        if name and name != self._cur_monitor_name:
+            self._relocate(name)
         self.win.show_all()
         self._activate_ime()
+        self._apply_highlights()
+        self._refresh_labels()
 
     def _do_toggle(self):
         if self.win.get_visible():
             self._do_hide()
         else:
             self._do_show()
+
+    # -- physical-key highlighting ---------------------------------------------
+
+    def _start_phys_listener(self):
+        self._phys_listener = PhysicalKeyboardListener(
+            lambda key, pressed: GLib.idle_add(self._on_phys_event, key, pressed))
+        self._phys_listener.start()
+
+    def _on_phys_event(self, key, pressed):
+        if not self.win or not self.win.get_visible():
+            if not pressed:
+                self._phys_held.discard(key)
+            return False
+        if pressed:
+            self._phys_held.add(key)
+        else:
+            self._phys_held.discard(key)
+        if key == "Shift":
+            # key caps show their shifted legends while Shift is held
+            self._refresh_labels()
+        self._apply_highlights()
+        return False
+
+    def _shift_effective(self):
+        """True while key caps should show shifted legends: the on-screen ⇧
+        is latched or a physical Shift key is held down."""
+        return self.shift or "Shift" in self._phys_held
+
+    def _refresh_labels(self):
+        """Refresh every key cap for the current view and shift state in
+        place (keeps button widgets, classes and highlights intact)."""
+        for label, btn in self._buttons_by_label.items():
+            child = btn.get_child()
+            if child is not None:
+                child.set_text(self._display_label(label))
+
+    def _apply_highlights(self):
+        targets = labels_for_held(self._phys_held, self.mode)
+        for label, btn in self._buttons_by_label.items():
+            ctx = btn.get_style_context()
+            if label in targets:
+                ctx.add_class("key-pressed")
+            else:
+                ctx.remove_class("key-pressed")
 
 # -- UI construction ---------------------------------------------------------
 
@@ -298,9 +433,9 @@ class HangeulOSK:
             self.grid_box.remove(child)
         self._shift_buttons.clear()
         self._mode_buttons.clear()
+        self._buttons_by_label.clear()
 
-        rows = (SYM_ROWS if self.symbols else
-                KO_ROWS if self.mode == "ko" else EN_ROWS)
+        rows = KO_ROWS if self.mode == "ko" else EN_ROWS
         bottom = KO_BOTTOM
 
         rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -317,41 +452,27 @@ class HangeulOSK:
         rows_box.pack_start(hbox, True, True, 0)
         self.grid_box.add(rows_box)
         self.grid_box.show_all()
+        self._apply_highlights()
 
     def _mk_button(self, label, bottom=False):
         btn = Gtk.Button(label=self._display_label(label))
-        if label in ("Shift", "Backspace", "Space", "Enter", "Hide", "한/영"):
+        _style_label(btn.get_child())
+        self._buttons_by_label[label] = btn
+        if label in ACTION_LABELS:
             btn.get_style_context().add_class("action")
             if label == "한/영":
                 btn.get_style_context().add_class("modetoggle")
                 self._mode_buttons.append(btn)
             elif label == "Shift":
                 self._shift_buttons.append(btn)
-        elif self.shift and label in SHIFT_JUNG:
-            btn.get_style_context().add_class("shift-on")
         btn.connect("clicked", self.on_key, label)
         return btn
 
     def _display_label(self, label):
-        if self.symbols:
-            if label == "-/_": return "-"
-            if label == "+/=": return "+"
-            if label == ":/;": return ":"
-            if label == "!/?": return "!"
-            if label == "</>": return "<"
-            if label == "[/]": return "["
-            if label == "]/}": return "]"
-            return label
-        if label in ("Shift", "Backspace", "Space", "Enter", "Hide", "한/영"):
-            return {"Shift": "⇧", "Backspace": "⌫", "Space": "␣",
-                    "Enter": "⏎", "Hide": "▽", "한/영": "한/영"}[label]
-        if self.mode == "ko" and self.shift:
-            if label in SHIFT_JUNG:
-                return SHIFT_JUNG[label]
-            if label in SHIFT_CONS and SHIFT_CONS[label] != label:
-                return SHIFT_CONS[label]
-        if self.mode == "en" and self.shift and len(label) == 1 and label.isalpha():
-            return label.upper()
+        if label in ACTION_LABELS:
+            return ACTION_LABELS[label]
+        if self._shift_effective():
+            return shifted_label(label, self.mode)
         return label
 
     # -- key dispatch -------------------------------------------------------------
@@ -363,21 +484,14 @@ class HangeulOSK:
                 ctx.add_class("shift-on")
             else:
                 ctx.remove_class("shift-on")
-        self._rebuild()
+        self._refresh_labels()
 
     def _effective_char(self, label):
         """Map a layout label to the char actually fed/injected."""
-        if self.symbols:
-            m = {"-/_": "-", "+/=": "+", ":/;": ":", "!/?": "!",
-                 "</>": "<", "[/]": "[", "]/}": "]"}
-            return m.get(label, label)
-        if self.mode == "ko" and self.shift:
-            if label in SHIFT_JUNG:
-                return SHIFT_JUNG[label]
-            if label in SHIFT_CONS:
-                return SHIFT_CONS[label]
-        if self.mode == "en" and self.shift and label.isalpha():
-            return label.upper()
+        if label in ACTION_LABELS:
+            return label
+        if self._shift_effective():
+            return shifted_label(label, self.mode)
         return label
 
     def on_key(self, btn, label):
@@ -390,7 +504,6 @@ class HangeulOSK:
         if label == "한/영":
             self._flush_preview()
             self.mode = "en" if self.mode == "ko" else "ko"
-            self.symbols = False
             self.shift = False
             self._sync_ime_mode()
             self._rebuild()
@@ -442,19 +555,38 @@ class HangeulOSK:
         # shift auto-release after one shifted keypress
         if was_shift and label != "Shift":
             self.shift = False
-            self._rebuild()
+            self._update_shift_visual()
             self._refresh_preview()
+
+    def _cancel_preview_clear(self):
+        """Cancel any pending preview-clear timer (safe if already fired)."""
+        if self._preview_clear_src is not None:
+            GLib.source_remove(self._preview_clear_src)
+            self._preview_clear_src = None
+
+    def _clear_preview(self):
+        self._preview_clear_src = None
+        self.preview.set_text("")
+        return False
 
     def _flush_preview(self):
         """Commit the composing syllable, inject it, echo briefly."""
+        self._cancel_preview_clear()
         text = self.composer.flush()
-        self.preview.set_text(text)
         if text:
             self.injector.inject_char(text)
-        if text:
-            GLib.timeout_add(350, lambda: self.preview.set_text(""), None)
+        buffer = self.composer.buffer()
+        if buffer:
+            # a new syllable is already composing; show it, not the commit
+            self.preview.set_text(buffer)
+        else:
+            self.preview.set_text(text)
+            if text:
+                self._preview_clear_src = GLib.timeout_add(
+                    350, self._clear_preview)
 
     def _refresh_preview(self):
+        self._cancel_preview_clear()
         self.preview.set_text("" if self.use_ime else self.composer.buffer())
 
     def run(self):
@@ -462,5 +594,11 @@ class HangeulOSK:
 
 
 if __name__ == "__main__":
-    app = HangeulOSK()
+    parser = argparse.ArgumentParser(description="Hangul on-screen keyboard")
+    parser.add_argument("--config", help="path to config JSON "
+                        "(default: ~/.config/hangeul-osk/config.json)")
+    parser.add_argument("--hidden", action="store_true",
+                        help="start hidden; use SIGUSR2/toggle to show")
+    args = parser.parse_args()
+    app = HangeulOSK(config_path=args.config, hidden=args.hidden)
     app.run()

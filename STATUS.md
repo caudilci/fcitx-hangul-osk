@@ -14,7 +14,84 @@ _Last updated: 2026-12-15 (Bazzite / Fedora 45, niri 26.04, Noctalia)_
 | Physical keyboard Korean via `fcitx5-hangul` while OSK is visible | ✅ verified (`rks` → 간, `dkssud` → 안녕 earlier; `gks` → 한 in kwrite today) |
 | OSK key click → fcitx5 → kwrite | ⚠️ expected to work since the injector fix; **real mouse-click test not yet re-run** after the fix (same code path as the verified direct injection) |
 | Fallback composer (`hangul.py`, no fcitx5-hangul) | ✅ unit tests pass (19 cases, plus exhaustive 11 172-syllable round-trip done earlier) |
-| Permanent install (`~/.local/share/hangeul-osk`, launcher, niri autostart, keybind) | ❌ not done — still running from scratch dir; this repo is the canonical copy |
+| **Follow active window across monitors** (`follow_active_window`) | ✅ works, verified live: focusing windows on eDP-1 / DP-11 / DP-12 moved the overlay to that output |
+| **Highlight physical-key presses** (`highlight_physical_keys`) | ✅ **verified live** after installing the udev rule from `setup-input-permissions.sh`: fake physical key `Q` (uinput device) lit the ㅂ button in `#fab387`, release cleared it; unit/UI/fake-evdev tests pass |
+| JSON config (`~/.config/hangeul-osk/config.json`, `config.example.json`) | ✅ works (defaults when absent; feature toggles + highlight colour) |
+| Swap-language key text (`한/영`) | ✅ fixed: Pango language pinned to `ko` on every label + launcher `LANG` fallback; composed syllable blocks instead of decomposed jamo under unset/C locale |
+| Launcher / keybind / autostart | ✅ `~/.local/bin/hangeul-osk` (`toggle|show|hide|start-hidden|status`), niri `Mod+Shift+Space` (repeat=false), `spawn-at-startup … "start-hidden"`; runs from the repo path (no `~/.local/share` copy) |
+| **Shifted key caps while Shift is held** (`layout.shifted_label`) | ✅ on-screen `⇧` latch and physical Shift both re-label the keys (`ㅂ`→`ㅃ` … `ㅐ`→`ㅒ`, `ㅔ`→`ㅖ`, `,`/`.`→`<`/`>`, English uppercase); verified live via uinput Shift hold + screenshot diff, and in-process |
+
+## Added features (2026-12-15)
+
+**1. Physical-key highlighting (`physkeys.py` + `layout.py`)**
+
+- `PhysicalKeyboardListener` reads every accessible keyboard `/dev/input/event*`
+  device (python-evdev, select loop, hotplug rescan every 2 s, no grab, ignores
+  auto-repeat, synthesizes releases when a device disappears).
+- Press/release events go through `GLib.idle_add` to the GTK main loop; the OSK
+  keeps a set of held physical keys and toggles the GTK class `key-pressed` on
+  matching buttons (CSS colour from config `highlight_color`).
+- Mapping is view-aware and pure-tested in `test_physkeys.py`:
+  - Korean view: unshifted Dubeolsik letter positions → base jamo buttons
+    (`q`→ㅂ … `o`→ㅐ, `p`→ㅔ); physical Shift highlights `⇧` and keeps the key
+    position (Shift+Q types ㅃ → lights the ㅂ button).  `,` `.` and
+    `KEY_HANGEUL` → 한/영 also highlight.
+  - English view: letters map to the same letter buttons; shift only lights `⇧`.
+  - Action keys Backspace / Space / Enter / 한/영 highlight their buttons.
+- If `/dev/input` is not readable, the listener logs one warning and stays idle
+  (keyboard still works normally).  `setup-input-permissions.sh` (run once with
+  sudo) installs `/etc/udev/rules.d/70-hangeul-osk-input.rules` with
+  `TAG+="uaccess"` on `ID_INPUT_KEYBOARD` event devices — no relogin needed,
+  persists in `/etc` overlay.  **Installed and live-verified on this host
+  (2026-12-15).**
+
+**2. Follow active window across outputs (`osk.py`)**
+
+- A daemon thread runs `niri msg -j event-stream`; on `WindowFocusChanged`,
+  `WorkspaceActivated`, `WorkspaceActiveWindowChanged`, `WindowsChanged`,
+  `WorkspacesChanged` it schedules a debounced (150 ms) check on the GTK loop.
+- Check resolves focused window → `workspace_id` → output via
+  `focused-window` + `workspaces` (no pointer fallback while following), and if
+  the OSK is visible and the output differs it recreates the layer-shell window
+  on the new output (`set_monitor` must happen pre-realize); new window is shown
+  before the old one is destroyed to avoid a gap.
+- Hidden OSK still relocates on the next show (`_do_show`).
+- Config `follow_active_window: false` disables the watcher (initial placement
+  on show is unchanged).
+
+**3. Swap-language key text fix (`osk.py` + launcher)**
+
+- Under an unset/C locale, Pango's default language becomes `c`; shaping the
+  precomposed label `한/영` then falls back into separate jamo glyphs
+  (`ㅎㅏㄴ/ㅇㅕㅇ`, ~83 px wide, stretching the bottom-left key to ~146 logical
+  px) instead of the composed syllable blocks (~29 px).
+- Fix: `_style_label()` sets a Pango `language=ko` attribute on every button
+  label and on the preview label (`Pango.Language.from_string("ko")`), so
+  `한/영` always renders as composed syllables regardless of process locale.
+  The launcher also exports `LANG=en_US.UTF-8` when `LANG` is unset/C/POSIX.
+- Verified: label layout width drops from 83 px (decomposed, no LANG) to 29 px
+  (composed); screenshot shows `한/영` as two syllable blocks and the bottom
+  row keys are evenly sized.
+
+**4. Shifted key caps (`layout.py` + `osk.py`)**
+
+- `layout.shifted_label(label, mode)` is the single pure source for
+  what a key shows while Shift is held: real Dubeolsik shift (`ㄱ→ㄲ`, `ㄷ→ㄸ`,
+  `ㅂ→ㅃ`, `ㅅ→ㅆ`, `ㅈ→ㅉ`, `ㅐ→ㅒ`, `ㅔ→ㅖ`; all other jamo unchanged),
+  English uppercase, `,`/`.`→`<`/`>` in ko/en.  The old `SHIFT_JUNG` map was
+  wrong for Dubeolsik (it shifted ㅏ→ㅐ, ㅗ→ㅘ, …); it was replaced.
+- `HangeulOSK._shift_effective()` = on-screen `⇧` latched **or** physical
+  `Shift` in `_phys_held`.  `_on_phys_event` refreshes key-cap text in place
+  on Shift press/release (no widget rebuild, highlights survive);
+  `_update_shift_visual` refreshes in place on the on-screen toggle too.
+  `_effective_char` follows the same state so a mouse click while physical
+  Shift is held types the legend shown.
+- Verified: unit tests (`test_shift_display.py`), in-process hidden-OSK
+  assertions for ⇧ latch / physical hold / English, and live: uinput keyboard
+  holding LeftShift (fake `hangeul-osk-shifttest-*` device) made an eDP-1
+  screenshot show `ㅃ ㅉ ㄸ ㄲ ㅆ ㅛ ㅕ ㅑ ㅒ ㅖ`, `⇧` highlighted orange and
+  bottom `,`/`.` as `<`/`>`; releasing Shift produced a pixel-identical
+  screenshot to the pre-test one (diff 0).
 
 ## What was broken today (and why)
 
@@ -128,6 +205,27 @@ fine, the `no_keymap` path behaves the same, fcitx5's grab is not involved.
     newline looks like "nothing happened".
 12. `niri msg -j focused-window` can transiently return `null` while focus is
     settling after `niri msg action focus-window`; re-check after a short sleep.
+13. **Following focus:** `niri msg -j event-stream` emits JSON lines; focus
+    changes appear as `{"WindowFocusChanged":{"id":N}}` preceded by
+    `{"WorkspaceActivated":{"id":W,"focused":true}}`.  `WorkspacesChanged` maps
+    workspace id → output; event names for windows/workspaces are enough to
+    debounce and re-resolve.  `gtk_layer_set_monitor()` only works before the
+    layer surface is realized, so moving monitors means creating a new
+    `Gtk.Window` (show it, then destroy the old one).
+14. **Physical keys:** `/dev/input/event*` is `root:input 0660` and the user is
+    not in `input`; logind `TakeDevice` is `NotInControl` for non-controller
+    processes.  A udev rule with `TAG+="uaccess"` on keyboard event devices is
+    applied by systemd's `73-seat-late.rules` (`RUN{builtin}+="uaccess"`) and
+    grants the active-seat user an ACL without relogin.  The OSK's own
+    `zwp_virtual_keyboard` injections never appear in `/dev/input`, so its own
+    typing does not echo as physical highlights (a uinput device would).
+    Live-test trick without touching the real keyboard:
+    `UInput.from_device("/dev/input/event3", name=...)` copies the hardware
+    keyboard's capabilities, so udev classifies it `ID_INPUT_KEYBOARD=1` and
+    the same uaccess rule gives it an ACL; hold a key with `ui.write(...)`
+    and screenshot the focused output via
+    `niri msg action screenshot-screen --write-to-disk true --path /tmp/x.png`
+    (2560×1600 physical for the 1.5× eDP-1; OSK is the bottom 354 px).
 
 ## Environment (reference)
 
@@ -142,8 +240,14 @@ fine, the `no_keymap` path behaves the same, fcitx5's grab is not involved.
 
 1. **Re-run the real mouse-click test** (click ㅎ ㅏ ㄴ on the OSK with kwrite
    focused → expect `한`) now that the injector is fixed.
-2. Move to permanent location: `~/.local/share/hangeul-osk/`, wrapper
-   `~/.local/bin/hangeul-osk` (`toggle|show|hide` via pidfile + signals).
-3. niri config: `spawn-at-startup "hangeul-osk"` (start hidden or shown) + a
-   keybind to toggle (pick a free chord).
-4. Polish: follow focused-window changes while visible; optional auto-hide.
+2. Launcher `~/.local/bin/hangeul-osk` ✅ (`toggle|show|hide|start-hidden|status`,
+   pidfile in `$XDG_RUNTIME_DIR`, repo path overridable via `HANGEUL_OSK_DIR`).
+3. niri config ✅ `spawn-at-startup "/home/cc/.local/bin/hangeul-osk" "start-hidden"`
+   + keybind `Mod+Shift+Space repeat=false hotkey-overlay-title="Toggle Hangeul OSK"`
+   → `hangeul-osk toggle`; verified live (synthetic Super+Shift+Space toggled
+   show/hide and IM `hangul` ↔ `keyboard-us`).  Optionally copy the repo to
+   `~/.local/share/hangeul-osk` later; currently the launcher runs it in place.
+4. ~~Polish: follow focused-window changes while visible~~ ✅ done;
+   physical-key highlighting is also live-verified (`setup-input-permissions.sh`
+   applied on this host).
+5. Optional: auto-hide.
