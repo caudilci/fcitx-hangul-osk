@@ -1,4 +1,4 @@
-# hangeul-osk
+# hangul-osk
 
 A Hangul (Korean) **on-screen keyboard** for Wayland compositors, built for
 niri + Noctalia on Bazzite (Fedora 45).
